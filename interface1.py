@@ -6,13 +6,15 @@ import seaborn as sns
 
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
 from sklearn.cluster import KMeans
-from sklearn_extra.cluster import KMedoids
+from kmedoids import KMedoids
 from sklearn.metrics import silhouette_score
 from sklearn.decomposition import PCA
 from sklearn.neighbors import KernelDensity
 from scipy.cluster.hierarchy import dendrogram, linkage as scipy_linkage
 from scipy.spatial.distance import cdist
 
+
+from supervise import render_supervised
 
 st.title("🧪 Data Mining Pipeline")
 st.markdown("""
@@ -1029,5 +1031,4 @@ print(score)
     # 📊 TAB 3 : APPRENTISSAGE SUPERVISÉ
     # ===============================
     with tab3:
-        st.header("📊 Apprentissage Supervisé")
-        st.info("🚧 Section à développer (classification / régression)")
+        render_supervised(st.session_state.df_clean)
