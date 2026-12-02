@@ -25,6 +25,30 @@ from sklearn.metrics import (accuracy_score, precision_recall_fscore_support,
 # =====================================================================
 # 🔧 OUTILS COMMUNS
 # =====================================================================
+def load_dataset(file):
+    """Charge un CSV ou un ARFF (upload Streamlit ou chemin de fichier)."""
+    import io
+    name = str(getattr(file, "name", file)).lower()
+    if name.endswith(".arff"):
+        from scipy.io import arff
+        if hasattr(file, "getvalue"):
+            raw = file.getvalue().decode("utf-8", errors="ignore")
+        else:
+            with open(file, encoding="utf-8", errors="ignore") as f:
+                raw = f.read()
+        data, _ = arff.loadarff(io.StringIO(raw))
+        df = pd.DataFrame(data)
+        for c in df.columns:                      # attributs nominaux : bytes -> str
+            if df[c].dtype == object:
+                df[c] = df[c].apply(lambda v: v.decode("utf-8") if isinstance(v, bytes) else v)
+        return df
+    return pd.read_csv(file)
+
+
+def _short(lst, n=8):
+    return ", ".join(lst) if len(lst) <= n else ", ".join(lst[:n]) + f" … (+{len(lst) - n})"
+
+
 def split_cols(df, feats):
     """Sépare les attributs en numériques et nominaux."""
     num = [c for c in feats
@@ -92,77 +116,94 @@ class MixedNaiveBayes:
 # 🌳 C4.5 (gain ratio, branches multiples pour nominal, seuil pour numérique)
 # =====================================================================
 class C45:
+    """C4.5 : gain ratio, branches multiples (nominal), seuil binaire (numérique).
+    Version vectorisée : rapide même avec des centaines d'attributs (ex. MNIST)."""
+
     def __init__(self, num_cols, cat_cols, max_depth=6, min_samples=2):
         self.num_cols, self.cat_cols = num_cols, cat_cols
         self.max_depth, self.min_samples = max_depth, min_samples
 
     def fit(self, X, y):
         X = X.reset_index(drop=True)
-        self.classes_ = np.unique(y)
-        self.tree_ = self._build(X, np.asarray(y), 0, set(self.cat_cols))
+        self.classes_, self.yi_ = np.unique(np.asarray(y), return_inverse=True)
+        self.K_ = len(self.classes_)
+        self.Xn_ = {c: X[c].values.astype(float) for c in self.num_cols}
+        self.Xc_ = {c: X[c].values for c in self.cat_cols}
+        self.tree_ = self._build(np.arange(len(X)), 0, set(self.cat_cols))
         return self
 
     @staticmethod
-    def _leaf(y):
-        v, c = np.unique(y, return_counts=True)
-        return {"leaf": True, "cls": v[c.argmax()], "n": len(y)}
+    def _ent(cnt):
+        tot = cnt.sum(axis=-1, keepdims=True)
+        p = cnt / np.maximum(tot, 1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lg = np.where(p > 0, np.log2(p), 0.0)
+        return -(p * lg).sum(axis=-1)
 
-    def _best_split(self, X, y, avail):
-        H, n, cands = entropy(y), len(y), []
-        for col in self.num_cols:                                  # --- numérique : seuils
-            xv = X[col].values
-            vals = np.unique(xv)
+    def _leaf(self, idx):
+        cnt = np.bincount(self.yi_[idx], minlength=self.K_)
+        return {"leaf": True, "cls": self.classes_[cnt.argmax()], "n": len(idx)}
+
+    def _best_split(self, idx, avail):
+        y, n, K = self.yi_[idx], len(idx), self.K_
+        total = np.bincount(y, minlength=K).astype(float)
+        H = self._ent(total)
+        cands = []
+        for col in self.num_cols:                       # --- numérique : meilleur seuil
+            xv = self.Xn_[col][idx]
+            order = np.argsort(xv, kind="stable")
+            xs, ys = xv[order], y[order]
+            valid = np.where(xs[:-1] != xs[1:])[0]
+            if len(valid) == 0:
+                continue
+            onehot = np.zeros((n, K))
+            onehot[np.arange(n), ys] = 1
+            left = onehot.cumsum(axis=0)[valid]
+            right = total - left
+            wl = (valid + 1) / n
+            wr = 1 - wl
+            gain = H - wl * self._ent(left) - wr * self._ent(right)
+            j = int(gain.argmax())
+            si = -(wl[j] * np.log2(wl[j]) + wr[j] * np.log2(wr[j]))
+            t = (xs[valid[j]] + xs[valid[j] + 1]) / 2
+            cands.append((gain[j], gain[j] / si, col, t))
+        for col in avail:                               # --- nominal : multi-branches
+            xv = self.Xc_[col][idx]
+            vals, inv = np.unique(xv, return_inverse=True)
             if len(vals) < 2:
                 continue
-            thr = (vals[:-1] + vals[1:]) / 2
-            if len(thr) > 50:
-                thr = np.unique(np.quantile(xv, np.linspace(0.02, 0.98, 50)))
-            for t in thr:
-                left = xv <= t
-                nl = left.sum()
-                if nl == 0 or nl == n:
-                    continue
-                w = np.array([nl, n - nl]) / n
-                gain = H - w[0] * entropy(y[left]) - w[1] * entropy(y[~left])
-                si = -(w * np.log2(w)).sum()
-                cands.append((gain, gain / si, col, t))
-        for col in avail:                                          # --- nominal : multi-branches
-            xv = X[col].values
-            vals, counts = np.unique(xv, return_counts=True)
-            if len(vals) < 2:
-                continue
-            w = counts / n
-            gain = H - sum(wi * entropy(y[xv == v]) for wi, v in zip(w, vals))
+            cnt = np.zeros((len(vals), K))
+            np.add.at(cnt, (inv, y), 1)
+            w = cnt.sum(axis=1) / n
+            gain = H - (w * self._ent(cnt)).sum()
             si = -(w * np.log2(w)).sum()
             cands.append((gain, gain / si, col, None))
         cands = [c for c in cands if c[0] > 1e-12]
         if not cands:
             return None
         avg = np.mean([c[0] for c in cands])
-        good = [c for c in cands if c[0] >= avg - 1e-12]           # règle C4.5
-        return max(good, key=lambda c: c[1])                       # meilleur gain ratio
+        good = [c for c in cands if c[0] >= avg - 1e-12]    # règle C4.5
+        return max(good, key=lambda c: c[1])                # meilleur gain ratio
 
-    def _build(self, X, y, depth, avail):
-        if len(np.unique(y)) == 1 or depth >= self.max_depth or len(y) < self.min_samples:
-            return self._leaf(y)
-        best = self._best_split(X, y, avail)
+    def _build(self, idx, depth, avail):
+        y = self.yi_[idx]
+        if len(np.unique(y)) == 1 or depth >= self.max_depth or len(idx) < self.min_samples:
+            return self._leaf(idx)
+        best = self._best_split(idx, avail)
         if best is None:
-            return self._leaf(y)
+            return self._leaf(idx)
         gain, ratio, col, t = best
-        node = self._leaf(y)
-        node.update({"leaf": False, "attr": col, "gain_ratio": ratio})
+        node = self._leaf(idx)
+        node.update({"leaf": False, "attr": col, "gain_ratio": float(ratio)})
         if t is not None:
-            mask = X[col].values <= t
-            node["thr"] = t
-            node["children"] = {
-                "<=": self._build(X[mask], y[mask], depth + 1, avail),
-                ">": self._build(X[~mask], y[~mask], depth + 1, avail),
-            }
+            mask = self.Xn_[col][idx] <= t
+            node["thr"] = float(t)
+            node["children"] = {"<=": self._build(idx[mask], depth + 1, avail),
+                                ">": self._build(idx[~mask], depth + 1, avail)}
         else:
-            node["children"] = {}
-            for v in np.unique(X[col].values):
-                mask = X[col].values == v
-                node["children"][v] = self._build(X[mask], y[mask], depth + 1, avail - {col})
+            xv = self.Xc_[col][idx]
+            node["children"] = {v: self._build(idx[xv == v], depth + 1, avail - {col})
+                                for v in np.unique(xv)}
         return node
 
     def _predict_row(self, row):
@@ -176,7 +217,17 @@ class C45:
         return node["cls"]
 
     def predict(self, X):
-        return np.array([self._predict_row(r) for r in X.to_dict("records")])
+        used = sorted(self._used_attrs(self.tree_))
+        rows = X[used].to_dict("records") if used else [{}] * len(X)
+        return np.array([self._predict_row(r) for r in rows])
+
+    def _used_attrs(self, node):
+        if node["leaf"]:
+            return set()
+        out = {node["attr"]}
+        for ch in node["children"].values():
+            out |= self._used_attrs(ch)
+        return out
 
     def to_text(self, node=None, indent=0):
         node = node or self.tree_
@@ -278,10 +329,18 @@ def render_supervised(df):
     st.subheader("⚙️ 1. Configuration des données")
     mode = st.radio("Type de tâche", ["Classification", "Régression"], horizontal=True, key="sup_mode")
     cols = df.columns.tolist()
-    target = st.selectbox("🎯 Variable cible", cols, key="sup_target")
+    target = st.selectbox("🎯 Variable cible", cols, index=len(cols) - 1, key="sup_target")
     feats_all = [c for c in cols if c != target]
-    feats = st.multiselect("📌 Attributs (features)", feats_all, default=feats_all,
-                           key=f"sup_feats_{target}")
+    if len(feats_all) > 15:
+        use_all = st.checkbox(f"Utiliser tous les attributs ({len(feats_all)})", value=True,
+                              key=f"sup_all_{target}")
+    else:
+        use_all = False
+    if use_all:
+        feats = feats_all
+    else:
+        feats = st.multiselect("📌 Attributs (features)", feats_all, default=feats_all,
+                               key=f"sup_feats_{target}")
     if not feats:
         st.warning("⚠️ Choisissez au moins un attribut.")
         return
@@ -302,8 +361,8 @@ def render_supervised(df):
 
     num_cols, cat_cols = split_cols(d, feats)
     c1, c2 = st.columns(2)
-    c1.markdown(f"🔢 **Numériques ({len(num_cols)})** : {', '.join(num_cols) or '—'}")
-    c2.markdown(f"🔤 **Nominaux ({len(cat_cols)})** : {', '.join(cat_cols) or '—'}")
+    c1.markdown(f"🔢 **Numériques ({len(num_cols)})** : {_short(num_cols) or '—'}")
+    c2.markdown(f"🔤 **Nominaux ({len(cat_cols)})** : {_short(cat_cols) or '—'}")
 
     X = d[feats].copy()
     for c in cat_cols:
