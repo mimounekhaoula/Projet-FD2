@@ -14,7 +14,7 @@ from scipy.cluster.hierarchy import dendrogram, linkage as scipy_linkage
 from scipy.spatial.distance import cdist
 
 
-from supervise import render_supervised
+from supervise import render_supervised, load_dataset
 
 st.title("🧪 Data Mining Pipeline")
 st.markdown("""
@@ -90,13 +90,19 @@ section[data-testid="stSidebar"] {
 # ===============================
 # 📂 UPLOAD DATA
 # ===============================
-file = st.sidebar.file_uploader("📂 Charger un fichier CSV", type=["csv"])
+file = st.sidebar.file_uploader("📂 Charger un fichier CSV", type=["csv", "arff"])
+import glob
+_local = sorted(glob.glob("*.csv") + glob.glob("*.arff"))
+if file is None and _local:
+    _choice = st.sidebar.selectbox("📁 Ou choisir un fichier du projet", ["—"] + _local)
+    if _choice != "—":
+        file = _choice
 
 if file is not None:
 
     # 🧠 DATA STATES — نحفظ df_original مرة واحدة فقط في session_state
     if "df_original" not in st.session_state:
-        df_original = pd.read_csv(file)
+        df_original = load_dataset(file)
         df_original = df_original.replace([np.inf, -np.inf], np.nan)
         st.session_state.df_original = df_original
         st.session_state.df_clean = df_original.copy()
