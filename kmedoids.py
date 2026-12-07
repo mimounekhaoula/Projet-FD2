@@ -1,4 +1,4 @@
-"""ls  — KMedoids (PAM, itération de Voronoi) sans dépendance à scikit-learn-extra."""
+""" — KMedoids (PAM, itération de Voronoi) sans dépendance à scikit-learn-extra."""
 import numpy as np
 from sklearn.metrics import pairwise_distances
 

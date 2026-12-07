@@ -101,11 +101,14 @@ if file is None and _local:
 if file is not None:
 
     # 🧠 DATA STATES — نحفظ df_original مرة واحدة فقط في session_state
-    if "df_original" not in st.session_state:
-        df_original = load_dataset(file)
-        df_original = df_original.replace([np.inf, -np.inf], np.nan)
+    file_id = str(getattr(file, "name", file))
+    if st.session_state.get("file_id") != file_id:
+        df_original = load_dataset(file).replace([np.inf, -np.inf], np.nan)
         st.session_state.df_original = df_original
         st.session_state.df_clean = df_original.copy()
+        for key in ("df_scaled", "algo_results", "sup_results"):
+            st.session_state.pop(key, None)
+        st.session_state.file_id = file_id
 
     df_clean = st.session_state.df_clean
 

@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
+from arbre_c45 import plot_c45
 
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -64,7 +65,7 @@ def build_prep(num_cols, cat_cols, scale=True):
         t.append(("num", StandardScaler() if scale else "passthrough", num_cols))
     if cat_cols:
         t.append(("cat", OneHotEncoder(handle_unknown="ignore"), cat_cols))
-    return ColumnTransformer(t)
+    return ColumnTransformer(t, verbose_feature_names_out=False)
 
 
 def entropy(y):
@@ -325,6 +326,8 @@ def render_supervised(df):
 ✔️ Gère les attributs **numériques** et **nominaux**
 """)
 
+    st.caption("ℹ️ Les données utilisées sont celles de l'onglet Prétraitement (valeurs manquantes et doublons déjà traités). La normalisation et l'encodage One-Hot sont appliqués automatiquement dans chaque modèle.")
+
     # ---------- 1. Configuration des données ----------
     st.subheader("⚙️ 1. Configuration des données")
     mode = st.radio("Type de tâche", ["Classification", "Régression"], horizontal=True, key="sup_mode")
@@ -395,9 +398,11 @@ def render_supervised(df):
     elif algo == "C4.5":
         md = st.slider("Profondeur maximale", 1, 15, 5, key="sup_md45")
         ms = st.slider("Nb minimum d'exemples pour diviser", 2, 30, 2, key="sup_ms45")
+        show_d = st.slider("Niveaux affichés dans le dessin", 1, 6, 3, key="sup_show45")
     elif algo == "CART":
         md = st.slider("Profondeur maximale", 1, 15, 5, key="sup_mdcart")
         msl = st.slider("Nb minimum d'exemples par feuille", 1, 30, 1, key="sup_msl")
+        show_d = st.slider("Niveaux affichés dans le dessin", 1, 6, 3, key="sup_showcart")
     elif algo == "Réseau de neurones":
         hid = st.text_input("Couches cachées (ex : 64,32)", "64,32", key="sup_hid")
         act = st.selectbox("Fonction d'activation", ["relu", "tanh", "logistic"], key="sup_act")
@@ -441,14 +446,16 @@ def render_supervised(df):
 
                 if algo == "C4.5":
                     st.markdown("#### 🌳 Arbre C4.5 appris")
-                    st.code(model.to_text(), language="text")
+                    st.pyplot(plot_c45(model.tree_, show_d))
+                    with st.expander("📄 Voir l'arbre en texte"):
+                        st.code(model.to_text(), language="text")
                 elif algo == "CART":
                     prep, tree = model.named_steps["prep"], model.named_steps["m"]
                     names = prep.get_feature_names_out()
-                    fig, ax = plt.subplots(figsize=(14, 7))
+                    fig, ax = plt.subplots(figsize=(max(12, 4.5 * 2 ** (show_d - 1)), 2.8 * (show_d + 1)))
                     plot_tree(tree, feature_names=names, class_names=[str(c) for c in tree.classes_],
-                              filled=True, max_depth=3, fontsize=8, ax=ax)
-                    st.markdown("#### 🌳 Arbre CART (3 premiers niveaux)")
+                              filled=True, max_depth=show_d, fontsize=9, ax=ax)
+                    st.markdown(f"#### 🌳 Arbre CART ({show_d} premiers niveaux)")
                     st.pyplot(fig)
                     imp = pd.Series(tree.feature_importances_, index=names).sort_values(ascending=False).head(10)
                     st.markdown("#### 📌 Importance des attributs")

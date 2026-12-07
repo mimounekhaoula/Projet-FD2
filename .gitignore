@@ -1,3 +1,4 @@
 __pycache__/
 *.pyc
 data_5000.arff
+test_*.csv
