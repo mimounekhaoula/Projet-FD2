@@ -424,20 +424,33 @@ C'est très important pour les algorithmes comme KMeans et PCA.
 
         numeric = df_clean.select_dtypes(include=np.number)
 
+        # 📌 Choix des colonnes à normaliser
+        sel_cols = list(numeric.columns)
+        if scaler_option != "Aucune":
+            if "norm_cols" in st.session_state:   # évite une erreur si les colonnes ont changé
+                st.session_state["norm_cols"] = [c for c in st.session_state["norm_cols"] if c in numeric.columns]
+            kw = {} if "norm_cols" in st.session_state else {"default": list(numeric.columns)}
+            sel_cols = st.multiselect("📏 Colonnes à normaliser (les autres restent inchangées)",
+                                      list(numeric.columns), key="norm_cols", **kw)
+            if not sel_cols:
+                st.warning("⚠️ Aucune colonne sélectionnée : aucune normalisation appliquée.")
+
         # ✅ نسختين منفصلتين: الأصلية والـ normalized
         df_raw = st.session_state.df_clean.copy()   # البيانات الأصلية (بعد التنظيف، قبل الـ scaling)
         df_scaled = df_raw.copy()                    # النسخة التي سيتم تطبيق الـ scaling عليها
 
-        if scaler_option == "MinMax":
+        if scaler_option != "Aucune" and not sel_cols:
+            st.session_state.df_scaled = df_raw.copy()
+        elif scaler_option == "MinMax":
             scaler = MinMaxScaler()
-            scaled_values = scaler.fit_transform(numeric)
-            df_scaled[numeric.columns] = scaled_values
+            scaled_values = scaler.fit_transform(numeric[sel_cols])
+            df_scaled[sel_cols] = scaled_values
             st.session_state.df_scaled = df_scaled
             st.success("✔️ MinMax Scaling : transforme les valeurs dans l'intervalle [0, 1] et sauvegardée.")
         elif scaler_option == "Standard":
             scaler = StandardScaler()
-            scaled_values = scaler.fit_transform(numeric)
-            df_scaled[numeric.columns] = scaled_values
+            scaled_values = scaler.fit_transform(numeric[sel_cols])
+            df_scaled[sel_cols] = scaled_values
             st.session_state.df_scaled = df_scaled
             st.success("✔️ Standard Scaling: mean=0 و std=1")
         else:
@@ -447,9 +460,9 @@ C'est très important pour les algorithmes comme KMeans et PCA.
         # =========================
         # 📊 COMPARISON (Avant / Après)
         # =========================
-        if scaler_option != "Aucune":
+        if scaler_option != "Aucune" and sel_cols:
             st.subheader("📊 Avant / Après Normalisation")
-            col = st.selectbox("📌 Choisir la colonne pour la comparaison", numeric.columns)
+            col = st.selectbox("📌 Choisir la colonne pour la comparaison", sel_cols)
             st.markdown("""**Line Plot (graphique en ligne) 📈
             Il relie les valeurs de la colonne dans l'ordre des lignes du dataset 
             — l'axe X = l'index (numéro de la ligne), l'axe Y = la valeur de la colonne. **""")
@@ -475,8 +488,8 @@ C'est très important pour les algorithmes comme KMeans et PCA.
             # جدول مقارنة إحصائية
             st.subheader("📊 Comparaison statistique")
             compare_table = pd.DataFrame({
-                "Avant (df_raw)": df_raw[numeric.columns].describe().loc[["mean", "std", "min", "max"]].round(3).T.apply(lambda r: f"mean={r['mean']} | std={r['std']} | min={r['min']} | max={r['max']}", axis=1),
-                "Après (df_scaled)": df_scaled[numeric.columns].describe().loc[["mean", "std", "min", "max"]].round(3).T.apply(lambda r: f"mean={r['mean']} | std={r['std']} | min={r['min']} | max={r['max']}", axis=1),
+                "Avant (df_raw)": df_raw[sel_cols].describe().loc[["mean", "std", "min", "max"]].round(3).T.apply(lambda r: f"mean={r['mean']} | std={r['std']} | min={r['min']} | max={r['max']}", axis=1),
+                "Après (df_scaled)": df_scaled[sel_cols].describe().loc[["mean", "std", "min", "max"]].round(3).T.apply(lambda r: f"mean={r['mean']} | std={r['std']} | min={r['min']} | max={r['max']}", axis=1),
             })
             st.dataframe(compare_table)
 

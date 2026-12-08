@@ -279,12 +279,19 @@ def run_prep(raw, mode, target, feats, test_size, opts):
 
     # ---------- 10. Normalisation ----------
     method = opts["scaler"]
+    scale_cols = opts.get("scale_cols")
+    if scale_cols is None:
+        scale_set = set(num_cols)
+    else:
+        scale_set = {str(c).strip() for c in scale_cols} & set(num_cols)
     Xs_tr, Xs_te = X_tr.copy(), X_te.copy()
-    scalers, rows = {}, []
+    scalers, scaler_objs, rows = {}, {}, []
     for col in num_cols:
         s = X_tr[col]
         out_ratio, skew = np.nan, np.nan
-        if s.nunique() <= 1:
+        if col not in scale_set:
+            name = "non sélectionnée (inchangée)"
+        elif s.nunique() <= 1:
             name = "aucune (constante)"
         elif method == "Aucune":
             name = "aucune"
@@ -309,15 +316,17 @@ def run_prep(raw, mode, target, feats, test_size, opts):
             Xs_tr[[col]] = sc.fit_transform(X_tr[[col]])
             Xs_te[[col]] = sc.transform(X_te[[col]])
             scalers[col] = name
+            scaler_objs[col] = sc
         rows.append({"Colonne": col, "Normaliseur": name,
                      "Outliers": "" if np.isnan(out_ratio) else f"{out_ratio:.1%}",
                      "Skewness": "" if np.isnan(skew) else f"{skew:+.2f}",
                      "Avant (min → max)": f"{s.min():.3g} → {s.max():.3g}",
                      "Après (min → max)": f"{Xs_tr[col].min():.3g} → {Xs_tr[col].max():.3g}"})
     items = [("text", f"Méthode choisie : **{method}** — appris sur le train, appliqué au test.  \n"
-                      "Elle est utilisée par les algorithmes sensibles à l'échelle (**KNN, réseau de neurones**). "
-                      "Pour les arbres (C4.5, CART), Naive Bayes et la régression linéaire, la normalisation ne "
-                      "change pas les prédictions : ils utilisent les données non normalisées, plus lisibles.")]
+                      f"Colonnes normalisées : **{len(scalers)}** sur {len(num_cols)} numérique(s) "
+                      f"({', '.join(scalers) or 'aucune'}).  \n"
+                      "Ce prétraitement est **enregistré** et utilisé par **tous les algorithmes** choisis ensuite "
+                      "(KNN, Naive Bayes, C4.5, CART, réseau de neurones, régressions).")]
     if rows:
         items.append(("df", pd.DataFrame(rows)))
     else:
@@ -338,7 +347,7 @@ def run_prep(raw, mode, target, feats, test_size, opts):
     res = {"X_train": X_tr, "X_test": X_te, "y_train": y_tr, "y_test": y_te,
            "X_train_scaled": Xs_tr, "X_test_scaled": Xs_te,
            "num_cols": num_cols, "cat_cols": cat_cols, "feats": list(X_tr.columns),
-           "scalers": scalers, "classes": mapping, "opts": dict(opts), "mode": mode, "target": target}
+           "scalers": scalers, "scaler_objs": scaler_objs, "classes": mapping, "opts": dict(opts), "mode": mode, "target": target}
     return res, report
 
 
@@ -362,24 +371,54 @@ def _render_report(report):
                     st.dataframe(content, use_container_width=True)
 
 
+def _scalable_candidates(raw, feats, convert_text):
+    """Colonnes que l'on peut normaliser : numériques, ou texte convertible en nombre (≥ 90 %)."""
+    out = []
+    for c in feats:
+        s = raw[c]
+        if pd.api.types.is_bool_dtype(s):
+            continue
+        if _is_num(s):
+            out.append(c)
+        elif convert_text:
+            t = s.astype("string").str.strip().str.replace(",", ".", regex=False)
+            t = t.replace({"": pd.NA, "nan": pd.NA, "None": pd.NA})
+            conv = pd.to_numeric(t, errors="coerce")
+            nn = int(s.notna().sum())
+            if nn > 0 and conv.notna().sum() >= 0.9 * nn:
+                out.append(c)
+    return out
+
+
 def render_prep_panel(raw, mode, target, feats, test_size):
     """Affiche les choix + le bouton « Analyser ». Retourne le résultat enregistré (à jour) ou None."""
     st.markdown("#### 🧪 Prétraitement personnalisé")
     st.caption("Choisissez vos traitements puis cliquez sur « Analyser le prétraitement » : toutes les étapes "
-               "s'affichent et le résultat est enregistré pour les algorithmes ci-dessous.")
+               "s'affichent et le résultat est enregistré : il sera appliqué à tous les algorithmes ci-dessous.")
     c1, c2 = st.columns(2)
     num_strat = c1.selectbox("Valeurs manquantes — attributs numériques", NUM_STRATS, key="pp_num")
     cat_strat = c2.selectbox("Valeurs manquantes — attributs nominaux", CAT_STRATS, key="pp_cat")
-    scaler = st.selectbox("Normalisation des attributs numériques", SCALERS, key="pp_scaler")
     c3, c4, c5 = st.columns(3)
     convert_text = c3.checkbox("Convertir les colonnes « texte » numériques", value=True, key="pp_conv")
     drop_dups = c4.checkbox("Supprimer les doublons", value=True, key="pp_dups")
     drop_useless = c5.checkbox("Supprimer les colonnes inutiles", value=True, key="pp_useless")
+    scaler = st.selectbox("Normalisation des attributs numériques", SCALERS, key="pp_scaler")
+    scale_cols = ()
+    if scaler != "Aucune":
+        cands = _scalable_candidates(raw, feats, convert_text)
+        ck = f"pp_scale_cols_{target}"
+        if ck in st.session_state:   # évite une erreur si la liste des colonnes a changé
+            st.session_state[ck] = [c for c in st.session_state[ck] if c in cands]
+        kw = {} if ck in st.session_state else {"default": cands}
+        chosen = st.multiselect("📏 Colonnes à normaliser (les autres restent inchangées)", cands, key=ck, **kw)
+        scale_cols = tuple(sorted(chosen))
+        if not scale_cols:
+            st.warning("⚠️ Aucune colonne sélectionnée : aucune normalisation ne sera appliquée.")
     max_missing = 0.5
     if drop_useless:
         max_missing = st.slider("Seuil de valeurs manquantes pour supprimer une colonne", 0.1, 0.9, 0.5, 0.05,
                                 key="pp_maxmiss")
-    opts = {"num_strat": num_strat, "cat_strat": cat_strat, "scaler": scaler, "convert_text": convert_text,
+    opts = {"num_strat": num_strat, "cat_strat": cat_strat, "scaler": scaler, "scale_cols": scale_cols, "convert_text": convert_text,
             "drop_dups": drop_dups, "drop_useless": drop_useless, "max_missing": float(max_missing)}
     sig = _signature(raw, mode, target, feats, test_size, opts)
 
@@ -405,6 +444,6 @@ def render_prep_panel(raw, mode, target, feats, test_size):
                    "cliquez à nouveau sur « Analyser le prétraitement ».")
         return None
     _render_report(report)
-    st.success("✅ Prétraitement enregistré : les algorithmes ci-dessous utilisent ces données "
+    st.success("✅ Prétraitement enregistré : TOUS les algorithmes ci-dessous utilisent ces données "
                f"({len(saved['X_train'])} lignes d'entraînement, {len(saved['X_test'])} de test).")
     return saved

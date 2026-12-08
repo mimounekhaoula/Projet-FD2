@@ -2,7 +2,28 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 
 
-def plot_c45(tree, max_display_depth=3):
+def tree_stats(tree):
+    """Profondeur (nb d'arêtes du plus long chemin), nb de nœuds, nb de feuilles d'un arbre C4.5."""
+    if tree["leaf"]:
+        return 0, 1, 1
+    depth, nodes, leaves = 0, 1, 0
+    for ch in tree["children"].values():
+        d, n, l = tree_stats(ch)
+        depth, nodes, leaves = max(depth, d + 1), nodes + n, leaves + l
+    return depth, nodes, leaves
+
+
+def _fig_size(n_leaves, depth):
+    w = min(160, max(8, 2.4 * n_leaves))
+    h = min(80, 2.3 * (depth + 1))
+    dpi = int(max(30, min(100, 30000 / max(w, h))))   # reste sous la limite d'image de matplotlib
+    return w, h, dpi
+
+
+def plot_c45(tree, max_display_depth=None):
+    """Dessine l'arbre C4.5. max_display_depth=None -> arbre COMPLET."""
+    if max_display_depth is None:
+        max_display_depth = 10 ** 9
     found = set()
 
     def _collect(node):
@@ -33,7 +54,8 @@ def plot_c45(tree, max_display_depth=3):
     n_leaves = counter[0]
     depth_shown = -min(y for _, y in pos.values())
 
-    fig, ax = plt.subplots(figsize=(min(40, max(8, 2.4 * n_leaves)), 2.3 * (depth_shown + 1)))
+    w, h, dpi = _fig_size(n_leaves, depth_shown)
+    fig, ax = plt.subplots(figsize=(w, h), dpi=dpi)
     ax.axis("off")
 
     def _draw(node, depth):
@@ -67,5 +89,21 @@ def plot_c45(tree, max_display_depth=3):
     ax.set_ylim(-depth_shown - 0.6, 0.6)
     ax.legend(handles=[Patch(fc=color[c], ec="#555555", label=c) for c in classes],
               title="Classe majoritaire", loc="upper left", fontsize=8)
+    plt.tight_layout()
+    return fig
+
+
+def plot_cart_full(tree, feature_names, class_names, max_display_depth=None):
+    """Dessine l'arbre CART (sklearn) ; max_display_depth=None -> complet."""
+    from sklearn.tree import plot_tree
+    depth, n_leaves = tree.get_depth(), tree.get_n_leaves()
+    if max_display_depth is not None and max_display_depth < depth:
+        depth = max_display_depth
+        n_leaves = min(n_leaves, 2 ** max_display_depth)
+    w, h, dpi = _fig_size(n_leaves, depth)
+    fig, ax = plt.subplots(figsize=(w, h), dpi=dpi)
+    fs = 9 if n_leaves <= 40 else (7 if n_leaves <= 150 else 5)
+    plot_tree(tree, feature_names=list(feature_names), class_names=class_names,
+              filled=True, impurity=True, fontsize=fs, max_depth=max_display_depth, ax=ax)
     plt.tight_layout()
     return fig

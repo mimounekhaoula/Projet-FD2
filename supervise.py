@@ -8,7 +8,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
-from arbre_c45 import plot_c45
+from arbre_c45 import plot_c45, plot_cart_full, tree_stats
+from reseau_neurones import plot_mlp, layers_table
 from prepro_sup import render_prep_panel
 
 from sklearn.model_selection import train_test_split
@@ -69,6 +70,14 @@ def build_prep(num_cols, cat_cols, scale=True):
     return ColumnTransformer(t, verbose_feature_names_out=False)
 
 
+def _png_download(fig, filename, key):
+    import io
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", bbox_inches="tight")
+    st.download_button("⬇️ Télécharger l'arbre (PNG)", buf.getvalue(), file_name=filename,
+                       mime="image/png", key=key)
+
+
 def entropy(y):
     _, c = np.unique(y, return_counts=True)
     p = c / c.sum()
@@ -121,9 +130,10 @@ class C45:
     """C4.5 : gain ratio, branches multiples (nominal), seuil binaire (numérique).
     Version vectorisée : rapide même avec des centaines d'attributs (ex. MNIST)."""
 
-    def __init__(self, num_cols, cat_cols, max_depth=6, min_samples=2):
+    def __init__(self, num_cols, cat_cols, max_depth=None, min_samples=2):
         self.num_cols, self.cat_cols = num_cols, cat_cols
-        self.max_depth, self.min_samples = max_depth, min_samples
+        self.max_depth = 10 ** 6 if max_depth is None else max_depth   # None = pas de limite
+        self.min_samples = min_samples
 
     def fit(self, X, y):
         X = X.reset_index(drop=True)
@@ -329,7 +339,8 @@ def render_supervised(df):
 
     st.caption("ℹ️ Par défaut, les données sont celles de l'onglet Prétraitement et chaque modèle fait lui-même "
                "sa normalisation et son encodage One-Hot. Cochez « Personnaliser le prétraitement » ci-dessous "
-               "pour choisir vous-même les traitements et voir toutes les étapes.")
+               "pour choisir vous-même les traitements (dont les colonnes à normaliser) : le résultat est "
+               "enregistré et appliqué à tous les algorithmes.")
 
     # ---------- 1. Configuration des données ----------
     st.subheader("⚙️ 1. Configuration des données")
@@ -409,14 +420,15 @@ def render_supervised(df):
     SC = True   # True : le modèle normalise lui-même (mode par défaut)
     if prep is not None:
         SC = False
-        if algo in ("KNN", "Réseau de neurones"):
-            X_tr, X_te = X_tr_s, X_te_s
-            st.caption("📏 Cet algorithme utilise les attributs normalisés par votre prétraitement.")
-            if prep["opts"]["scaler"] == "Aucune":
-                st.warning("⚠️ Aucune normalisation choisie : KNN et le réseau de neurones peuvent être moins précis.")
+        X_tr, X_te = X_tr_s, X_te_s      # le prétraitement enregistré s'applique à TOUS les algorithmes
+        sc_cols = list(prep["scalers"])
+        if sc_cols:
+            st.caption(f"📏 Prétraitement enregistré appliqué à cet algorithme — colonnes normalisées : "
+                       f"{_short(sc_cols)}.")
         else:
-            st.caption("ℹ️ Cet algorithme utilise les données imputées non normalisées "
-                       "(la normalisation ne change pas ses prédictions).")
+            st.caption("📏 Prétraitement enregistré appliqué à cet algorithme (aucune colonne normalisée).")
+            if algo in ("KNN", "Réseau de neurones"):
+                st.warning("⚠️ Aucune normalisation choisie : KNN et le réseau de neurones peuvent être moins précis.")
 
     # ---------- Paramètres ----------
     if algo == "KNN":
@@ -425,18 +437,19 @@ def render_supervised(df):
     elif algo == "Naive Bayes":
         alpha = st.slider("α (lissage de Laplace)", 0.1, 5.0, 1.0, 0.1, key="sup_alpha")
     elif algo == "C4.5":
-        md = st.slider("Profondeur maximale", 1, 15, 5, key="sup_md45")
         ms = st.slider("Nb minimum d'exemples pour diviser", 2, 30, 2, key="sup_ms45")
-        show_d = st.slider("Niveaux affichés dans le dessin", 1, 6, 3, key="sup_show45")
+        show_d = st.slider("Profondeur affichée dans le dessin (jusqu'à 10)", 1, 10, 5, key="sup_show45")
+        st.caption("🌳 L'arbre est construit entièrement ; ce curseur limite seulement le dessin.")
     elif algo == "CART":
-        md = st.slider("Profondeur maximale", 1, 15, 5, key="sup_mdcart")
         msl = st.slider("Nb minimum d'exemples par feuille", 1, 30, 1, key="sup_msl")
-        show_d = st.slider("Niveaux affichés dans le dessin", 1, 6, 3, key="sup_showcart")
+        show_d = st.slider("Profondeur affichée dans le dessin (jusqu'à 10)", 1, 10, 5, key="sup_showcart")
+        st.caption("🌳 L'arbre est construit entièrement ; ce curseur limite seulement le dessin.")
     elif algo == "Réseau de neurones":
         hid = st.text_input("Couches cachées (ex : 64,32)", "64,32", key="sup_hid")
         act = st.selectbox("Fonction d'activation", ["relu", "tanh", "logistic"], key="sup_act")
         it = st.slider("Itérations max", 100, 2000, 500, 100, key="sup_it")
         lr = st.select_slider("Learning rate", [0.0001, 0.001, 0.01, 0.1], value=0.001, key="sup_lr")
+        max_h = st.slider("Couches cachées affichées dans le dessin", 1, 6, 2, key="sup_maxh")
     elif algo == "Linéaire simple":
         simple_feat = st.selectbox("Attribut unique", feats, key="sup_simple_feat")
 
@@ -452,10 +465,10 @@ def render_supervised(df):
                 elif algo == "Naive Bayes":
                     model = MixedNaiveBayes(num_cols, cat_cols, alpha).fit(X_tr, y_tr)
                 elif algo == "C4.5":
-                    model = C45(num_cols, cat_cols, md, ms).fit(X_tr, y_tr)
+                    model = C45(num_cols, cat_cols, None, ms).fit(X_tr, y_tr)
                 elif algo == "CART":
                     model = Pipeline([("prep", build_prep(num_cols, cat_cols, scale=False)),
-                                      ("m", DecisionTreeClassifier(criterion="gini", max_depth=md,
+                                      ("m", DecisionTreeClassifier(criterion="gini", max_depth=None,
                                                                    min_samples_leaf=msl, random_state=0))])
                     model.fit(X_tr, y_tr)
                 else:  # Réseau de neurones
@@ -474,18 +487,28 @@ def render_supervised(df):
                 show_confusion(y_te.values, y_pred)
 
                 if algo == "C4.5":
-                    st.markdown("#### 🌳 Arbre C4.5 appris")
-                    st.pyplot(plot_c45(model.tree_, show_d))
+                    depth, n_nodes, n_leaves = tree_stats(model.tree_)
+                    st.markdown(f"#### 🌳 Arbre C4.5 appris (dessin : {show_d} niveaux max)")
+                    a, b, c = st.columns(3)
+                    a.metric("📏 Profondeur de l'arbre", depth)
+                    b.metric("🔵 Nombre de nœuds", n_nodes)
+                    c.metric("🍃 Nombre de feuilles", n_leaves)
+                    fig_t = plot_c45(model.tree_, show_d)
+                    st.pyplot(fig_t, use_container_width=False)
+                    _png_download(fig_t, "arbre_c45.png", "sup_dl_c45")
                     with st.expander("📄 Voir l'arbre en texte"):
                         st.code(model.to_text(), language="text")
                 elif algo == "CART":
                     prep, tree = model.named_steps["prep"], model.named_steps["m"]
                     names = prep.get_feature_names_out()
-                    fig, ax = plt.subplots(figsize=(max(12, 4.5 * 2 ** (show_d - 1)), 2.8 * (show_d + 1)))
-                    plot_tree(tree, feature_names=names, class_names=[str(c) for c in tree.classes_],
-                              filled=True, max_depth=show_d, fontsize=9, ax=ax)
-                    st.markdown(f"#### 🌳 Arbre CART ({show_d} premiers niveaux)")
-                    st.pyplot(fig)
+                    st.markdown(f"#### 🌳 Arbre CART appris (dessin : {show_d} niveaux max)")
+                    a, b, c = st.columns(3)
+                    a.metric("📏 Profondeur de l'arbre", tree.get_depth())
+                    b.metric("🔵 Nombre de nœuds", tree.tree_.node_count)
+                    c.metric("🍃 Nombre de feuilles", tree.get_n_leaves())
+                    fig = plot_cart_full(tree, names, [str(c) for c in tree.classes_], show_d)
+                    st.pyplot(fig, use_container_width=False)
+                    _png_download(fig, "arbre_cart.png", "sup_dl_cart")
                     imp = pd.Series(tree.feature_importances_, index=names).sort_values(ascending=False).head(10)
                     st.markdown("#### 📌 Importance des attributs")
                     st.bar_chart(imp)
@@ -496,6 +519,13 @@ def render_supervised(df):
                     ax.set_ylabel("Loss")
                     ax.set_title("Courbe de loss (rétropropagation)")
                     st.pyplot(fig)
+                    mlp, pre = model.named_steps["m"], model.named_steps["prep"]
+                    in_names = list(pre.get_feature_names_out())
+                    out_names = ([f"P({mlp.classes_[1]})"] if mlp.n_outputs_ == 1
+                                 else [str(c) for c in mlp.classes_])
+                    st.markdown("#### 🧠 Architecture du réseau de neurones")
+                    st.pyplot(plot_mlp(mlp, in_names, out_names, max_hidden=max_h))
+                    st.dataframe(layers_table(mlp, len(in_names)), use_container_width=True, hide_index=True)
 
             # ===== RÉGRESSION =====
             else:
@@ -543,6 +573,14 @@ def render_supervised(df):
                     ax.set_ylabel("Valeur prédite")
                     ax.set_title("Réel vs Prédit")
                 st.pyplot(fig)
+
+                if algo == "Réseau de neurones":
+                    pipe = model.regressor_
+                    mlp, pre = pipe.named_steps["m"], pipe.named_steps["prep"]
+                    in_names = list(pre.get_feature_names_out())
+                    st.markdown("#### 🧠 Architecture du réseau de neurones")
+                    st.pyplot(plot_mlp(mlp, in_names, [str(target)], max_hidden=max_h))
+                    st.dataframe(layers_table(mlp, len(in_names)), use_container_width=True, hide_index=True)
 
             # ---- sauvegarde pour la comparaison ----
             st.session_state.setdefault("sup_results", {})
