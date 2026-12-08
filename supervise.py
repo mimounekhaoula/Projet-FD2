@@ -9,6 +9,7 @@ import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
 from arbre_c45 import plot_c45
+from prepro_sup import render_prep_panel
 
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -326,7 +327,9 @@ def render_supervised(df):
 ✔️ Gère les attributs **numériques** et **nominaux**
 """)
 
-    st.caption("ℹ️ Les données utilisées sont celles de l'onglet Prétraitement (valeurs manquantes et doublons déjà traités). La normalisation et l'encodage One-Hot sont appliqués automatiquement dans chaque modèle.")
+    st.caption("ℹ️ Par défaut, les données sont celles de l'onglet Prétraitement et chaque modèle fait lui-même "
+               "sa normalisation et son encodage One-Hot. Cochez « Personnaliser le prétraitement » ci-dessous "
+               "pour choisir vous-même les traitements et voir toutes les étapes.")
 
     # ---------- 1. Configuration des données ----------
     st.subheader("⚙️ 1. Configuration des données")
@@ -354,29 +357,42 @@ def render_supervised(df):
     if mode == "Classification" and pd.api.types.is_numeric_dtype(df[target]) and df[target].nunique() > 20:
         st.warning("⚠️ Cible numérique avec beaucoup de valeurs distinctes : choisissez plutôt la Régression.")
 
-    d = df[feats + [target]].replace([np.inf, -np.inf], np.nan).dropna()
-    removed = len(df) - len(d)
-    if removed > 0:
-        st.caption(f"ℹ️ {removed} ligne(s) avec valeurs manquantes ignorée(s) (traitez-les dans l'onglet Prétraitement).")
-    if len(d) < 10:
-        st.error("❌ Pas assez de données.")
-        return
+    # ---------- Prétraitement : automatique (par défaut) ou personnalisé ----------
+    custom = st.checkbox("🧪 Personnaliser le prétraitement (analyser les étapes)", value=False, key="sup_custom")
+    test_size = st.slider("Taille du jeu de test", 0.1, 0.5, 0.3, 0.05, key="sup_test")
+    raw = df[feats + [target]].replace([np.inf, -np.inf], np.nan)
+    prep = None
+    if custom:
+        prep = render_prep_panel(raw, mode, target, feats, test_size)
+        if prep is None:
+            return
+        X_tr, X_te, y_tr, y_te = prep["X_train"], prep["X_test"], prep["y_train"], prep["y_test"]
+        X_tr_s, X_te_s = prep["X_train_scaled"], prep["X_test_scaled"]
+        feats = prep["feats"]
+        num_cols, cat_cols = prep["num_cols"], prep["cat_cols"]
+        d = pd.concat([X_tr, X_te])
+    else:
+        d = raw.dropna()
+        removed = len(raw) - len(d)
+        if removed > 0:
+            st.caption(f"ℹ️ {removed} ligne(s) avec valeurs manquantes ignorée(s) (traitez-les dans l'onglet Prétraitement "
+                       "ou cochez « Personnaliser le prétraitement »).")
+        if len(d) < 10:
+            st.error("❌ Pas assez de données.")
+            return
+        num_cols, cat_cols = split_cols(d, feats)
+        X = d[feats].copy()
+        for c in cat_cols:
+            X[c] = X[c].astype(str)
+        y = d[target].astype(str) if mode == "Classification" else d[target].astype(float)
+        stratify = None
+        if mode == "Classification" and y.value_counts().min() >= 2:
+            stratify = y
+        X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=test_size, random_state=42, stratify=stratify)
 
-    num_cols, cat_cols = split_cols(d, feats)
     c1, c2 = st.columns(2)
     c1.markdown(f"🔢 **Numériques ({len(num_cols)})** : {_short(num_cols) or '—'}")
     c2.markdown(f"🔤 **Nominaux ({len(cat_cols)})** : {_short(cat_cols) or '—'}")
-
-    X = d[feats].copy()
-    for c in cat_cols:
-        X[c] = X[c].astype(str)
-    y = d[target].astype(str) if mode == "Classification" else d[target].astype(float)
-
-    test_size = st.slider("Taille du jeu de test", 0.1, 0.5, 0.3, 0.05, key="sup_test")
-    stratify = None
-    if mode == "Classification" and y.value_counts().min() >= 2:
-        stratify = y
-    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=test_size, random_state=42, stratify=stratify)
     st.caption(f"📦 Entraînement : {len(X_tr)} lignes | Test : {len(X_te)} lignes")
 
     # ---------- 2. Algorithme ----------
@@ -388,6 +404,19 @@ def render_supervised(df):
         algo = st.selectbox("Choisir l'algorithme", ["Linéaire simple", "Linéaire multiple", "Réseau de neurones"],
                             key="sup_algo_reg")
     mini_cours(algo)
+
+    # ---------- Données utilisées par l'algorithme ----------
+    SC = True   # True : le modèle normalise lui-même (mode par défaut)
+    if prep is not None:
+        SC = False
+        if algo in ("KNN", "Réseau de neurones"):
+            X_tr, X_te = X_tr_s, X_te_s
+            st.caption("📏 Cet algorithme utilise les attributs normalisés par votre prétraitement.")
+            if prep["opts"]["scaler"] == "Aucune":
+                st.warning("⚠️ Aucune normalisation choisie : KNN et le réseau de neurones peuvent être moins précis.")
+        else:
+            st.caption("ℹ️ Cet algorithme utilise les données imputées non normalisées "
+                       "(la normalisation ne change pas ses prédictions).")
 
     # ---------- Paramètres ----------
     if algo == "KNN":
@@ -417,7 +446,7 @@ def render_supervised(df):
             # ===== CLASSIFICATION =====
             if mode == "Classification":
                 if algo == "KNN":
-                    model = Pipeline([("prep", build_prep(num_cols, cat_cols)),
+                    model = Pipeline([("prep", build_prep(num_cols, cat_cols, scale=SC)),
                                       ("m", KNeighborsClassifier(n_neighbors=min(k, len(X_tr)), metric=metric))])
                     model.fit(X_tr, y_tr)
                 elif algo == "Naive Bayes":
@@ -431,7 +460,7 @@ def render_supervised(df):
                     model.fit(X_tr, y_tr)
                 else:  # Réseau de neurones
                     layers = tuple(int(v) for v in hid.replace(" ", "").split(",") if v)
-                    model = Pipeline([("prep", build_prep(num_cols, cat_cols)),
+                    model = Pipeline([("prep", build_prep(num_cols, cat_cols, scale=SC)),
                                       ("m", MLPClassifier(hidden_layer_sizes=layers, activation=act, max_iter=it,
                                                           learning_rate_init=lr, random_state=0))])
                     model.fit(X_tr, y_tr)
@@ -477,7 +506,7 @@ def render_supervised(df):
                     model = Pipeline([("prep", build_prep(n_u, c_u, scale=False)), ("m", LinearRegression())])
                 else:
                     layers = tuple(int(v) for v in hid.replace(" ", "").split(",") if v)
-                    reg = Pipeline([("prep", build_prep(n_u, c_u)),
+                    reg = Pipeline([("prep", build_prep(n_u, c_u, scale=SC)),
                                     ("m", MLPRegressor(hidden_layer_sizes=layers, activation=act, max_iter=it,
                                                        learning_rate_init=lr, random_state=0))])
                     model = TransformedTargetRegressor(regressor=reg, transformer=StandardScaler())
